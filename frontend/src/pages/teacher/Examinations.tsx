@@ -214,10 +214,15 @@ export default function Examinations() {
                 {importPreview.summary.withErrors > 0 && <span className="text-destructive">{importPreview.summary.withErrors} with errors</span>}
               </div>
               {importPreview.summary.withErrors > 0 && (
-                <label className="flex items-center gap-2 text-[13px]">
-                  <input type="checkbox" checked={skipInvalid} onChange={(e) => setSkipInvalid(e.target.checked)} />
-                  Skip rows with errors and import valid rows only
-                </label>
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-2 text-[13px]">
+                    <input type="checkbox" checked={skipInvalid} onChange={(e) => setSkipInvalid(e.target.checked)} />
+                    Skip rows with errors, including missing marks, and import valid rows only
+                  </label>
+                  <p className="text-xs text-muted-foreground">
+                    Skipped or absent students stay in the examination with a Missing status. Their marks can be entered later from the examination page.
+                  </p>
+                </div>
               )}
               <div className="max-h-52 overflow-auto rounded-md border">
                 <Table>
