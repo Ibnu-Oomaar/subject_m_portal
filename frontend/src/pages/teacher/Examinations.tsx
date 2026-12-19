@@ -1,6 +1,6 @@
 import { useQuery } from '@tanstack/react-query';
-import { Download, FileText, Plus } from 'lucide-react';
-import { useState } from 'react';
+import { Download, FileText, Plus, Upload } from 'lucide-react';
+import { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { toast } from 'sonner';
 import { EmptyState, ErrorState, PageHeader, StateBadge, TableSkeleton } from '@/components/common';
@@ -20,6 +20,7 @@ export default function Examinations() {
   const navigate = useNavigate();
   const [term, setTerm] = useState<'all' | Term>('all');
   const [creating, setCreating] = useState(false);
+  const uploadRef = useRef<HTMLInputElement>(null);
   const list = useQuery({
     queryKey: ['examinations', 'list', yearId, sectionId, term],
     queryFn: () => api.get<Examination[]>('/examinations', { academicYearId: yearId, sectionId, term: term === 'all' ? undefined : term }),
@@ -36,6 +37,21 @@ export default function Examinations() {
         description={`Class ${section?.label} · ${year?.label}${closed ? ' (closed, read only history)' : ''}. Create each examination with its own maximum marks, enter results, and review past examinations.`}
         actions={
           <>
+            <input
+              ref={uploadRef}
+              type="file"
+              accept=".xlsx,.xls,.csv,.pdf,.doc,.docx,image/*"
+              className="sr-only"
+              aria-label="Upload examination"
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) toast.success('Examination file selected', { description: file.name });
+                e.target.value = '';
+              }}
+            />
+            <Button variant="outline" size="sm" onClick={() => uploadRef.current?.click()} disabled={closed} title={closed ? 'This academic year is closed' : undefined}>
+              <Upload /> Upload exam
+            </Button>
             {term !== 'all' && (
               <Button variant="outline" size="sm" onClick={() => void api.download('/exports/exam-marks', { academicYearId: yearId, sectionId, term }).then((n) => toast.success(`Downloaded ${n}`)).catch((e) => toast.error(errorMessage(e)))}>
                 <Download /> Export {TERM_LABELS[term]}
