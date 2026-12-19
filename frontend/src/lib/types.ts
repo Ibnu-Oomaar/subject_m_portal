@@ -338,6 +338,7 @@ export interface ExamImportPreviewRow {
   studentId: string;
   fullName: string;
   marks: string;
+  action: 'enter' | 'update';
   status: 'ready' | 'error';
   issues: ImportIssue[];
 }
@@ -346,6 +347,7 @@ export interface ExamImportPreview {
   expiresInSeconds: number;
   fileName: string;
   columns: { recognised: Record<string, string>; ignored: string[] };
-  summary: { totalRows: number; importable: number; withErrors: number; withWarnings: number };
+  summary: { totalRows: number; importable: number; updates: number; withErrors: number; withWarnings: number };
+  existingExamination: boolean;
   rows: ExamImportPreviewRow[];
 }

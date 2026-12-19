@@ -312,4 +312,41 @@ describe('student access: own records only', () => {
     expect((await c.loginStudent("T-1001' OR '1'='1")).status).toBe(401);
     expect((await c.get('/me/profile')).status).toBe(401);
   });
+  test('examination imports can skip blank marks, then fill missing and update entered marks later', async () => {
+    const examName = 'Incremental Import Test';
+    const preview = async (csv: string) => {
+      const form = new FormData();
+      form.append('academicYearId', year);
+      form.append('sectionId', S.B!);
+      form.append('term', '3');
+      form.append('name', examName);
+      form.append('maxMarks', '50');
+      form.append('file', new Blob([csv], { type: 'text/csv' }), 'results.csv');
+      return teacher.post('/examinations/import/preview', form);
+    };
+
+    const first = await preview('Student ID,Marks\nT-1004,38\nT-1003,\n');
+    expect(first.status).toBe(200);
+    expect(first.body.summary).toMatchObject({ importable: 1, withErrors: 1, updates: 0 });
+    const firstCommit = await teacher.post('/examinations/import/commit', { token: first.body.token, skipInvalid: true });
+    expect(firstCommit.status).toBe(201);
+    expect(firstCommit.body).toMatchObject({ imported: 1, created: 1, updated: 0, skippedRows: 1 });
+    const examId = firstCommit.body.examination.id;
+    let rows = (await teacher.get(`/examinations/${examId}/sheet`)).body.rows;
+    expect(rows.find((row: any) => row.enrollmentId === E.dan)).toMatchObject({ marks: 38, state: 'entered' });
+    expect(rows.find((row: any) => row.enrollmentId === E.cynthia)).toMatchObject({ marks: null, state: 'missing' });
+
+    const second = await preview('Student ID,Marks\nT-1004,37\nT-1003,30\nT-1001,45\n');
+    expect(second.status).toBe(200);
+    expect(second.body.existingExamination).toBe(true);
+    expect(second.body.summary).toMatchObject({ importable: 3, updates: 1, withErrors: 0 });
+    const secondCommit = await teacher.post('/examinations/import/commit', { token: second.body.token });
+    expect(secondCommit.status).toBe(201);
+    expect(secondCommit.body).toMatchObject({ imported: 3, created: 2, updated: 1, skippedRows: 0 });
+    rows = (await teacher.get(`/examinations/${examId}/sheet`)).body.rows;
+    expect(rows.find((row: any) => row.enrollmentId === E.dan)).toMatchObject({ marks: 37, state: 'entered' });
+    expect(rows.find((row: any) => row.enrollmentId === E.cynthia)).toMatchObject({ marks: 30, state: 'entered' });
+    expect(rows.find((row: any) => row.enrollmentId === E.amina)).toMatchObject({ marks: 45, state: 'entered' });
+    expect(rows.find((row: any) => row.enrollmentId === E.brian)).toMatchObject({ marks: null, state: 'missing' });
+  });
 });

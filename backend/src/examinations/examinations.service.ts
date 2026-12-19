@@ -200,10 +200,10 @@ export class ExaminationsService {
           `SELECT e.id AS enrollment_id, s.student_id, s.full_name, m.marks AS mark, coalesce(m.version, 0) AS version, m.status
              FROM enrollments e
              JOIN students s ON s.id = e.student_id
-             LEFT JOIN examinations x ON x.academic_year_id = $2 AND x.section_id = $1 AND lower(x.name) = lower($3)
+             LEFT JOIN examinations x ON x.academic_year_id = $2 AND x.section_id = $1 AND x.term = $4 AND lower(x.name) = lower($3)
              LEFT JOIN exam_marks m ON m.enrollment_id = e.id AND m.examination_id = x.id
-            WHERE e.academic_year_id = $2 AND e.section_id = $1 AND s.student_id = ANY($4::text[])`,
-          [input.sectionId, input.academicYearId, input.name, ids],
+            WHERE e.academic_year_id = $2 AND e.section_id = $1 AND s.student_id = ANY($5::text[])`,
+          [input.sectionId, input.academicYearId, input.name, input.term, ids],
         )
       : [];
     const byId = new Map(enrollments.map((r) => [r.student_id, r]));
@@ -243,16 +243,23 @@ export class ExaminationsService {
         studentId: row.studentId,
         fullName: enrollment?.full_name ?? row.fullName,
         marks: row.marks,
+        action: enrollment?.mark !== null && enrollment?.mark !== undefined ? 'update' : 'enter',
         status: hasError ? 'error' : 'ready',
         issues,
       };
     });
 
-    const duplicate = await this.dataSource.query(
-      `SELECT id FROM examinations WHERE academic_year_id = $1 AND section_id = $2 AND term = $3 AND lower(name) = lower($4)`,
+    const [existingExam] = (await this.dataSource.query(
+      `SELECT id, max_marks FROM examinations WHERE academic_year_id = $1 AND section_id = $2 AND term = $3 AND lower(name) = lower($4)`,
       [input.academicYearId, input.sectionId, input.term, input.name],
-    );
-    if (duplicate.length) throw Errors.duplicate(`"${input.name}" already exists for this term and section.`, { examinationId: duplicate[0].id });
+    )) as Array<{ id: string; max_marks: string }>;
+    if (existingExam && Number(existingExam.max_marks) !== input.maxMarks) {
+      throw Errors.conflict(
+        `An examination named "${input.name}" already exists with a maximum of ${Number(existingExam.max_marks)}. Use that maximum to add or update results.`,
+        { examinationId: existingExam.id, maxMarks: Number(existingExam.max_marks) },
+        'EXAMINATION_MAX_MISMATCH',
+      );
+    }
 
     const token = randomUUID();
     await this.state.setJson(`exam-import:${token}`, {
@@ -264,6 +271,7 @@ export class ExaminationsService {
       name: input.name,
       maxMarks: input.maxMarks,
       examDate: input.examDate ?? null,
+      examinationId: existingExam?.id ?? null,
       rows: plan,
       errorCount: rows.filter((row) => row.status === 'error').length,
     }, 30 * 60);
@@ -276,9 +284,11 @@ export class ExaminationsService {
       summary: {
         totalRows: rows.length,
         importable: plan.length,
+        updates: rows.filter((row) => row.status === 'ready' && row.action === 'update').length,
         withErrors: rows.filter((row) => row.status === 'error').length,
         withWarnings: rows.filter((row) => row.issues.some((issue) => issue.severity === 'warning')).length,
       },
+      existingExamination: !!existingExam,
       rows,
     };
   }
@@ -296,6 +306,7 @@ export class ExaminationsService {
         name: string;
         maxMarks: number;
         examDate: string | null;
+        examinationId: string | null;
         rows: Array<{ enrollmentId: string; marks: number; version: number }>;
         errorCount: number;
       }>(`exam-import:${token}`);
@@ -308,53 +319,128 @@ export class ExaminationsService {
         const year = await m.findOneBy(AcademicYear, { id: plan.academicYearId });
         if (!year) throw Errors.notFound('Academic year');
         if (year.status === 'closed') throw Errors.conflict('This academic year is closed.', undefined, 'ACADEMIC_YEAR_CLOSED');
-        const duplicate = await m.query(
-          `SELECT id FROM examinations WHERE academic_year_id = $1 AND section_id = $2 AND term = $3 AND lower(name) = lower($4)`,
-          [plan.academicYearId, plan.sectionId, plan.term, plan.name],
-        );
-        if (duplicate.length) throw Errors.duplicate(`"${plan.name}" already exists for this term and section.`);
-
-        const exam = await m.save(
-          Examination,
-          m.create(Examination, {
-            academicYearId: plan.academicYearId,
+        let exam = await m
+          .createQueryBuilder(Examination, 'x')
+          .setLock('pessimistic_write')
+          .where('x.academicYearId = :yearId AND x.sectionId = :sectionId AND x.term = :term AND lower(x.name) = lower(:name)', {
+            yearId: plan.academicYearId,
             sectionId: plan.sectionId,
             term: plan.term,
             name: plan.name,
-            maxMarks: plan.maxMarks,
-            examDate: plan.examDate,
-            createdById: auth.userId,
-          }),
-        );
-        for (const row of plan.rows) {
-          await m.save(
-            ExamMark,
-            m.create(ExamMark, {
-              examinationId: exam.id,
-              enrollmentId: row.enrollmentId,
-              marks: row.marks,
-              status: 'entered',
-              version: 1,
-              updatedById: auth.userId,
+          })
+          .getOne();
+        if (exam && exam.maxMarks !== plan.maxMarks) {
+          throw Errors.conflict('The examination maximum changed after preview. Preview the file again.', undefined, 'IMPORT_STALE');
+        }
+        const isNewExam = !exam;
+        if (!exam) {
+          exam = await m.save(
+            Examination,
+            m.create(Examination, {
+              academicYearId: plan.academicYearId,
+              sectionId: plan.sectionId,
+              term: plan.term,
+              name: plan.name,
+              maxMarks: plan.maxMarks,
+              examDate: plan.examDate,
+              createdById: auth.userId,
             }),
           );
+        }
+        const expectedExamId = plan.examinationId ?? null;
+        if (expectedExamId !== exam.id && (expectedExamId !== null || !isNewExam)) {
+          throw Errors.conflict('The examination changed after preview. Preview the file again before importing.', undefined, 'IMPORT_STALE');
+        }
+
+        const batchId = randomUUID();
+        const existingMarks = plan.rows.length
+          ? await m
+              .createQueryBuilder(ExamMark, 'k')
+              .setLock('pessimistic_write')
+              .where('k.examinationId = :examId AND k.enrollmentId IN (:...ids)', {
+                examId: exam.id,
+                ids: plan.rows.map((row) => row.enrollmentId),
+              })
+              .getMany()
+          : [];
+        const marksByEnrollment = new Map(existingMarks.map((mark) => [mark.enrollmentId, mark]));
+        let created = 0;
+        let updated = 0;
+        let unchanged = 0;
+        for (const row of plan.rows) {
+          const current = marksByEnrollment.get(row.enrollmentId);
+          if ((current?.version ?? 0) !== row.version || current?.status === 'finalized') {
+            throw Errors.conflict('Some results changed after preview. Preview the file again before importing.', undefined, 'IMPORT_STALE');
+          }
+          if (current) {
+            if (current.marks === row.marks) {
+              unchanged++;
+              continue;
+            }
+            await m.update(ExamMark, { id: current.id }, { marks: row.marks, version: current.version + 1, updatedById: auth.userId });
+            await this.audit.log(m, {
+              actor: auth,
+              action: 'exam_mark.update',
+              entityType: 'exam_mark',
+              entityId: current.id,
+              batchId,
+              academicYearId: plan.academicYearId,
+              sectionId: plan.sectionId,
+              before: { marks: current.marks },
+              after: { marks: row.marks },
+              context: { examName: plan.name, term: plan.term, academicYear: year.label, source: 'import' },
+            });
+            updated++;
+          } else {
+            const mark = await m.save(
+              ExamMark,
+              m.create(ExamMark, {
+                examinationId: exam.id,
+                enrollmentId: row.enrollmentId,
+                marks: row.marks,
+                status: 'entered',
+                version: 1,
+                updatedById: auth.userId,
+              }),
+            );
+            await this.audit.log(m, {
+              actor: auth,
+              action: 'exam_mark.create',
+              entityType: 'exam_mark',
+              entityId: mark.id,
+              batchId,
+              academicYearId: plan.academicYearId,
+              sectionId: plan.sectionId,
+              after: { marks: row.marks },
+              context: { examName: plan.name, term: plan.term, academicYear: year.label, source: 'import' },
+            });
+            created++;
+          }
         }
         const section = await m.findOneByOrFail(Section, { id: plan.sectionId });
         await this.audit.log(m, {
           actor: auth,
-          action: 'examination.import',
+          action: isNewExam ? 'examination.import' : 'examination.results_import',
           entityType: 'examination',
           entityId: exam.id,
+          batchId,
           academicYearId: plan.academicYearId,
           sectionId: plan.sectionId,
-          after: { name: plan.name, term: plan.term, maxMarks: plan.maxMarks, examDate: plan.examDate, importedMarks: plan.rows.length, fileName: plan.fileName },
+          after: { name: plan.name, term: plan.term, maxMarks: plan.maxMarks, createdMarks: created, updatedMarks: updated, unchangedMarks: unchanged, skippedRows: plan.errorCount, fileName: plan.fileName },
           context: { sectionLabel: section.label, examName: plan.name, term: plan.term, academicYear: year.label, fileName: plan.fileName },
         });
-        return exam;
+        return { exam, created, updated, unchanged };
       });
       await this.state.delete(`exam-import:${token}`);
       await this.state.invalidate(`year:${plan.academicYearId}`);
-      return { examination: await this.getAccessible(auth, result.id), imported: plan.rows.length, skippedRows: plan.errorCount };
+      return {
+        examination: await this.getAccessible(auth, result.exam.id),
+        imported: plan.rows.length,
+        created: result.created,
+        updated: result.updated,
+        unchanged: result.unchanged,
+        skippedRows: plan.errorCount,
+      };
     } finally {
       await this.state.releaseLock(`exam-import:lock:${token}`, lock);
     }

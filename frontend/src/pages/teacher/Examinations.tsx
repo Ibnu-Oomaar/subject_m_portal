@@ -13,7 +13,7 @@ import { Progress } from '@/components/ui/progress';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useWorkspace } from '@/hooks/useWorkspace';
-import { api, errorMessage } from '@/lib/api';
+import { ApiError, api, errorMessage } from '@/lib/api';
 import { fmtDate, fmtMarks, TERM_LABELS, TERMS } from '@/lib/format';
 import { invalidateResults } from '@/lib/queryClient';
 import type { Examination, ExamImportPreview, Term } from '@/lib/types';
@@ -58,19 +58,31 @@ export default function Examinations() {
     onError: (e) => toast.error('Could not read the examination file', { description: errorMessage(e) }),
   });
   const commitImport = useMutation({
-    mutationFn: () => api.post<{ examination: Examination; imported: number; skippedRows: number }>('/examinations/import/commit', {
+    mutationFn: () => api.post<{ examination: Examination; imported: number; created: number; updated: number; unchanged: number; skippedRows: number }>('/examinations/import/commit', {
       token: importPreview!.token,
       skipInvalid,
     }),
     onSuccess: (result) => {
-      toast.success(`Imported ${result.imported} student result${result.imported === 1 ? '' : 's'}.`);
+      const parts = [
+        result.created ? `${result.created} added` : '',
+        result.updated ? `${result.updated} updated` : '',
+        result.unchanged ? `${result.unchanged} unchanged` : '',
+        result.skippedRows ? `${result.skippedRows} skipped` : '',
+      ].filter(Boolean);
+      toast.success(parts.length ? `Results saved: ${parts.join(', ')}.` : 'No results needed updating.');
       setImportOpen(false);
       setImportFile(null);
       setImportPreview(null);
       void invalidateResults();
       void list.refetch();
     },
-    onError: (e) => toast.error('Nothing was imported', { description: errorMessage(e) }),
+    onError: (e) => {
+      if (e instanceof ApiError && ['IMPORT_EXPIRED', 'IMPORT_STALE'].includes(e.code)) {
+        setImportPreview(null);
+        setSkipInvalid(false);
+      }
+      toast.error('Could not complete the import', { description: errorMessage(e) });
+    },
   });
   const closed = year?.status === 'closed';
 
@@ -179,7 +191,9 @@ export default function Examinations() {
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>Upload examination results</DialogTitle>
-            <DialogDescription>Upload an Excel or CSV file with Student ID and Marks columns. Results are matched to students in the selected class.</DialogDescription>
+            <DialogDescription>
+              Upload a CSV or Excel file with Student ID and Marks columns. Re-uploading this examination updates entered marks and fills in missing results. Blank marks stay missing.
+            </DialogDescription>
           </DialogHeader>
 
           <div className="grid gap-3 sm:grid-cols-2">
@@ -203,7 +217,7 @@ export default function Examinations() {
 
           <div className="rounded-md border px-3 py-2 text-[13px]">
             <span className="font-medium">{importFile?.name}</span>
-            <span className="ml-2 text-muted-foreground">Student ID and Marks are required</span>
+            <span className="ml-2 text-muted-foreground">Student ID is required; leave Marks blank to keep that student missing</span>
           </div>
 
           {importPreview && (
@@ -211,8 +225,12 @@ export default function Examinations() {
               <div className="flex gap-4 text-xs">
                 <span>{importPreview.summary.totalRows} rows</span>
                 <span className="text-state-finalized">{importPreview.summary.importable} ready</span>
+                {importPreview.summary.updates > 0 && <span className="text-state-partial">{importPreview.summary.updates} will update existing marks</span>}
                 {importPreview.summary.withErrors > 0 && <span className="text-destructive">{importPreview.summary.withErrors} with errors</span>}
               </div>
+              {importPreview.existingExamination && (
+                <p className="text-xs text-muted-foreground">This examination already exists. Valid rows can update entered marks or fill marks that are currently missing.</p>
+              )}
               {importPreview.summary.withErrors > 0 && (
                 <div className="space-y-1.5">
                   <label className="flex items-center gap-2 text-[13px]">
@@ -232,7 +250,7 @@ export default function Examinations() {
                       <TableHead>Student ID</TableHead>
                       <TableHead>Student</TableHead>
                       <TableHead className="text-right">Marks</TableHead>
-                      <TableHead>Status</TableHead>
+                      <TableHead>Action / status</TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -243,7 +261,7 @@ export default function Examinations() {
                         <TableCell>{row.fullName || '—'}</TableCell>
                         <TableCell className="text-right">{row.marks}</TableCell>
                         <TableCell>
-                          {row.status === 'ready' ? <StateBadge state="entered" /> : (
+                          {row.status === 'ready' ? <span className={row.action === 'update' ? 'text-state-partial' : 'text-state-finalized'}>{row.action === 'update' ? 'Update entered mark' : 'Enter mark'}</span> : (
                             <span className="text-xs text-destructive">{row.issues.map((issue) => issue.message).join(' ')}</span>
                           )}
                         </TableCell>
