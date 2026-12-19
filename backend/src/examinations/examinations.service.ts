@@ -223,7 +223,8 @@ export class ExaminationsService {
       if ((repeated.get(studentId) ?? []).length > 1) issues.push({ severity: 'error', code: 'DUPLICATE_STUDENT_ID', field: 'Student ID', message: `Student ID ${studentId} appears more than once in this file.` });
 
       const marks = Number(row.marks);
-      if (row.marks === '' || !Number.isFinite(marks)) issues.push({ severity: 'error', code: 'INVALID_MARKS', field: 'Marks', message: 'Marks must be a number.' });
+      if (row.marks === '') issues.push({ severity: 'error', code: 'MISSING_MARKS', field: 'Marks', message: 'Mark is missing; this student will remain Missing.' });
+      else if (!Number.isFinite(marks)) issues.push({ severity: 'error', code: 'INVALID_MARKS', field: 'Marks', message: 'Marks must be a number.' });
       else if (marks < 0) issues.push({ severity: 'error', code: 'NEGATIVE_MARKS', field: 'Marks', message: 'Marks cannot be negative.' });
       else if (marks > input.maxMarks) issues.push({ severity: 'error', code: 'MARKS_TOO_HIGH', field: 'Marks', message: `Marks cannot exceed ${input.maxMarks}.` });
       else if (Math.round(marks * 100) / 100 !== marks) issues.push({ severity: 'error', code: 'INVALID_DECIMAL', field: 'Marks', message: 'Use at most two decimal places.' });
