@@ -13,10 +13,14 @@ import { MarksService } from '../marks/marks.service';
 import { ExaminationsService } from './examinations.service';
 
 const maxMarks = z
-  .number('Enter the maximum marks')
-  .positive('The maximum must be greater than 0')
-  .max(1000, 'The maximum cannot exceed 1000')
-  .refine(hasAtMostTwoDecimals, 'Use at most two decimal places');
+  .preprocess(
+    (value) => (typeof value === 'string' && value.trim() !== '' ? Number(value) : value),
+    z
+      .number('Enter the maximum marks')
+      .positive('The maximum must be greater than 0')
+      .max(1000, 'The maximum cannot exceed 1000')
+      .refine(hasAtMostTwoDecimals, 'Use at most two decimal places'),
+  );
 
 const examDate = z
   .string()
