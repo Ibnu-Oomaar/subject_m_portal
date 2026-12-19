@@ -332,3 +332,20 @@ export interface ImportResult {
   returningStudents: number;
   skippedRows: number;
 }
+
+export interface ExamImportPreviewRow {
+  rowNumber: number;
+  studentId: string;
+  fullName: string;
+  marks: string;
+  status: 'ready' | 'error';
+  issues: ImportIssue[];
+}
+export interface ExamImportPreview {
+  token: string;
+  expiresInSeconds: number;
+  fileName: string;
+  columns: { recognised: Record<string, string>; ignored: string[] };
+  summary: { totalRows: number; importable: number; withErrors: number; withWarnings: number };
+  rows: ExamImportPreviewRow[];
+}

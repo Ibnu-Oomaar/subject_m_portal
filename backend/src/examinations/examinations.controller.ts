@@ -1,10 +1,13 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Put, Query, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { memoryStorage } from 'multer';
 import { z } from 'zod';
 import { Auth, Roles } from '../common/decorators';
 import { hasAtMostTwoDecimals } from '../common/decimal';
 import { cleanText, termSchema, uuidParam, uuidSchema } from '../common/schemas';
 import type { AuthContext } from '../common/types';
 import { ZodPipe } from '../common/zod.pipe';
+import { Errors } from '../common/errors';
 import { examMarksSaveSchema, type ExamMarksSaveDto } from '../marks/marks.schemas';
 import { MarksService } from '../marks/marks.service';
 import { ExaminationsService } from './examinations.service';
@@ -56,6 +59,27 @@ const sheetQuery = z.object({
 });
 type SheetQuery = z.infer<typeof sheetQuery>;
 
+const examImportPreviewSchema = z.object({
+  academicYearId: uuidSchema,
+  sectionId: uuidSchema,
+  term: termSchema,
+  name: cleanText(120),
+  maxMarks: maxMarks,
+  examDate: examDate.nullable().optional(),
+});
+type ExamImportPreviewDto = z.infer<typeof examImportPreviewSchema>;
+
+const examImportCommitSchema = z.object({
+  token: uuidSchema,
+  skipInvalid: z.boolean().default(false),
+});
+
+interface UploadedExamFile {
+  originalname: string;
+  size: number;
+  buffer: Buffer;
+}
+
 @Controller('examinations')
 @Roles('teacher')
 export class ExaminationsController {
@@ -72,6 +96,24 @@ export class ExaminationsController {
   @Post()
   create(@Auth() auth: AuthContext, @Body(new ZodPipe(createSchema)) dto: CreateDto) {
     return this.exams.create(auth, dto);
+  }
+
+  @Post('import/preview')
+  @HttpCode(200)
+  @UseInterceptors(FileInterceptor('file', { storage: memoryStorage(), limits: { fileSize: 5 * 1024 * 1024, files: 1, fields: 10 } }))
+  previewImport(
+    @Auth() auth: AuthContext,
+    @UploadedFile() file: UploadedExamFile | undefined,
+    @Body(new ZodPipe(examImportPreviewSchema)) dto: ExamImportPreviewDto,
+  ) {
+    if (!file) throw Errors.badRequest('Choose an Excel (.xlsx) or CSV (.csv) file to upload.', undefined, 'FILE_REQUIRED');
+    const name = Buffer.from(file.originalname, 'latin1').toString('utf8');
+    return this.exams.previewImport(auth, name, file.buffer, dto);
+  }
+
+  @Post('import/commit')
+  commitImport(@Auth() auth: AuthContext, @Body(new ZodPipe(examImportCommitSchema)) dto: z.infer<typeof examImportCommitSchema>) {
+    return this.exams.commitImport(auth, dto.token, dto.skipInvalid);
   }
 
   @Get(':id')

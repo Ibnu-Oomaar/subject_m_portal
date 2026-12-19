@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { Download, FileText, Plus, Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
@@ -6,13 +6,17 @@ import { toast } from 'sonner';
 import { EmptyState, ErrorState, PageHeader, StateBadge, TableSkeleton } from '@/components/common';
 import { Button } from '@/components/ui/button';
 import { Card } from '@/components/ui/card';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 import { Progress } from '@/components/ui/progress';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { useWorkspace } from '@/hooks/useWorkspace';
 import { api, errorMessage } from '@/lib/api';
 import { fmtDate, fmtMarks, TERM_LABELS, TERMS } from '@/lib/format';
-import type { Examination, Term } from '@/lib/types';
+import { invalidateResults } from '@/lib/queryClient';
+import type { Examination, ExamImportPreview, Term } from '@/lib/types';
 import { ExamFormDialog } from './ExamFormDialog';
 
 export default function Examinations() {
@@ -21,10 +25,52 @@ export default function Examinations() {
   const [term, setTerm] = useState<'all' | Term>('all');
   const [creating, setCreating] = useState(false);
   const uploadRef = useRef<HTMLInputElement>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importFile, setImportFile] = useState<File | null>(null);
+  const [importName, setImportName] = useState('');
+  const [importMax, setImportMax] = useState('');
+  const [importDate, setImportDate] = useState('');
+  const [importPreview, setImportPreview] = useState<ExamImportPreview | null>(null);
+  const [skipInvalid, setSkipInvalid] = useState(false);
   const list = useQuery({
     queryKey: ['examinations', 'list', yearId, sectionId, term],
     queryFn: () => api.get<Examination[]>('/examinations', { academicYearId: yearId, sectionId, term: term === 'all' ? undefined : term }),
     enabled: !!yearId && !!sectionId,
+  });
+  const previewImport = useMutation({
+    mutationFn: () => {
+      if (!importFile) throw new Error('Choose an examination file.');
+      if (!yearId || !sectionId) throw new Error('Select an academic year and class first.');
+      const form = new FormData();
+      form.append('academicYearId', yearId);
+      form.append('sectionId', sectionId);
+      form.append('term', String(term === 'all' ? 1 : term));
+      form.append('name', importName.trim());
+      form.append('maxMarks', importMax);
+      if (importDate) form.append('examDate', importDate);
+      form.append('file', importFile);
+      return api.upload<ExamImportPreview>('/examinations/import/preview', form);
+    },
+    onSuccess: (preview) => {
+      setImportPreview(preview);
+      setSkipInvalid(false);
+    },
+    onError: (e) => toast.error('Could not read the examination file', { description: errorMessage(e) }),
+  });
+  const commitImport = useMutation({
+    mutationFn: () => api.post<{ examination: Examination; imported: number; skippedRows: number }>('/examinations/import/commit', {
+      token: importPreview!.token,
+      skipInvalid,
+    }),
+    onSuccess: (result) => {
+      toast.success(`Imported ${result.imported} student result${result.imported === 1 ? '' : 's'}.`);
+      setImportOpen(false);
+      setImportFile(null);
+      setImportPreview(null);
+      void invalidateResults();
+      void list.refetch();
+    },
+    onError: (e) => toast.error('Nothing was imported', { description: errorMessage(e) }),
   });
   const closed = year?.status === 'closed';
 
@@ -40,12 +86,20 @@ export default function Examinations() {
             <input
               ref={uploadRef}
               type="file"
-              accept=".xlsx,.xls,.csv,.pdf,.doc,.docx,image/*"
+              accept=".xlsx,.csv"
               className="sr-only"
               aria-label="Upload examination"
               onChange={(e) => {
                 const file = e.target.files?.[0];
-                if (file) toast.success('Examination file selected', { description: file.name });
+                if (file) {
+                  setImportFile(file);
+                  setImportName('');
+                  setImportMax('');
+                  setImportDate('');
+                  setImportPreview(null);
+                  setSkipInvalid(false);
+                  setImportOpen(true);
+                }
                 e.target.value = '';
               }}
             />
@@ -120,6 +174,104 @@ export default function Examinations() {
           </Table>
         )}
       </Card>
+
+      <Dialog open={importOpen} onOpenChange={(open) => !previewImport.isPending && !commitImport.isPending && setImportOpen(open)}>
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Upload examination results</DialogTitle>
+            <DialogDescription>Upload an Excel or CSV file with Student ID and Marks columns. Results are matched to students in the selected class.</DialogDescription>
+          </DialogHeader>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div>
+              <Label htmlFor="import-exam-name" className="mb-1.5">Examination name</Label>
+              <Input id="import-exam-name" value={importName} onChange={(e) => setImportName(e.target.value)} placeholder="For example: Term 2 Mathematics" />
+            </div>
+            <div>
+              <Label htmlFor="import-exam-max" className="mb-1.5">Maximum marks</Label>
+              <Input id="import-exam-max" type="number" min="0" step="any" value={importMax} onChange={(e) => setImportMax(e.target.value)} placeholder="e.g. 40" />
+            </div>
+            <div>
+              <Label htmlFor="import-exam-term" className="mb-1.5">Term</Label>
+              <Input id="import-exam-term" value={TERM_LABELS[term === 'all' ? 1 : term]} disabled />
+            </div>
+            <div>
+              <Label htmlFor="import-exam-date" className="mb-1.5">Date <span className="font-normal text-muted-foreground">(optional)</span></Label>
+              <Input id="import-exam-date" type="date" value={importDate} onChange={(e) => setImportDate(e.target.value)} />
+            </div>
+          </div>
+
+          <div className="rounded-md border px-3 py-2 text-[13px]">
+            <span className="font-medium">{importFile?.name}</span>
+            <span className="ml-2 text-muted-foreground">Student ID and Marks are required</span>
+          </div>
+
+          {importPreview && (
+            <div className="space-y-3">
+              <div className="flex gap-4 text-xs">
+                <span>{importPreview.summary.totalRows} rows</span>
+                <span className="text-state-finalized">{importPreview.summary.importable} ready</span>
+                {importPreview.summary.withErrors > 0 && <span className="text-destructive">{importPreview.summary.withErrors} with errors</span>}
+              </div>
+              {importPreview.summary.withErrors > 0 && (
+                <label className="flex items-center gap-2 text-[13px]">
+                  <input type="checkbox" checked={skipInvalid} onChange={(e) => setSkipInvalid(e.target.checked)} />
+                  Skip rows with errors and import valid rows only
+                </label>
+              )}
+              <div className="max-h-52 overflow-auto rounded-md border">
+                <Table>
+                  <TableHeader>
+                    <TableRow className="hover:bg-transparent">
+                      <TableHead>Row</TableHead>
+                      <TableHead>Student ID</TableHead>
+                      <TableHead>Student</TableHead>
+                      <TableHead className="text-right">Marks</TableHead>
+                      <TableHead>Status</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {importPreview.rows.map((row) => (
+                      <TableRow key={row.rowNumber}>
+                        <TableCell>{row.rowNumber}</TableCell>
+                        <TableCell>{row.studentId}</TableCell>
+                        <TableCell>{row.fullName || '—'}</TableCell>
+                        <TableCell className="text-right">{row.marks}</TableCell>
+                        <TableCell>
+                          {row.status === 'ready' ? <StateBadge state="entered" /> : (
+                            <span className="text-xs text-destructive">{row.issues.map((issue) => issue.message).join(' ')}</span>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setImportOpen(false)} disabled={previewImport.isPending || commitImport.isPending}>Cancel</Button>
+            {!importPreview ? (
+              <Button
+                loading={previewImport.isPending}
+                disabled={!importName.trim() || !importMax}
+                onClick={() => previewImport.mutate()}
+              >
+                Preview import
+              </Button>
+            ) : (
+              <Button
+                loading={commitImport.isPending}
+                disabled={importPreview.summary.importable === 0 || (importPreview.summary.withErrors > 0 && !skipInvalid)}
+                onClick={() => commitImport.mutate()}
+              >
+                Import {importPreview.summary.importable} result{importPreview.summary.importable === 1 ? '' : 's'}
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <ExamFormDialog open={creating} onOpenChange={setCreating} yearId={yearId} sections={sections} defaultSectionId={sectionId} defaultTerm={term === 'all' ? 1 : term} onSaved={(created) => created.length === 1 && navigate(`/examinations/${created[0]!.id}`)} />
     </div>

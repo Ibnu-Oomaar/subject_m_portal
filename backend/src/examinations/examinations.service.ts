@@ -14,6 +14,8 @@ import { StudentsService } from '../students/students.service';
 import { TeacherScopeService } from '../teachers/teachers.service';
 import { ExamMark } from './exam-mark.entity';
 import { Examination } from './examination.entity';
+import { parseExamFile } from './exam-import-parser';
+import { isValidStudentId, normalizeStudentId } from '../students/students.service';
 
 export interface ExaminationView {
   id: string;
@@ -174,6 +176,187 @@ export class ExaminationsService {
     await this.state.invalidate(`year:${input.academicYearId}`);
     const rows: ExamRow[] = await this.dataSource.query(`${EXAM_SQL} WHERE x.id = ANY($1::uuid[]) ORDER BY sec.label`, [created]);
     return rows.map(toView);
+  }
+
+  async previewImport(
+    auth: AuthContext,
+    fileName: string,
+    buffer: Buffer,
+    input: { academicYearId: string; sectionId: string; term: number; name: string; maxMarks: number; examDate?: string | null },
+  ) {
+    await this.scope.assertSection(auth, input.sectionId);
+    const [year] = (await this.dataSource.query(`SELECT id, label, status FROM academic_years WHERE id = $1`, [input.academicYearId])) as Array<{
+      id: string;
+      label: string;
+      status: 'planned' | 'active' | 'closed';
+    }>;
+    if (!year) throw Errors.notFound('Academic year');
+    if (year.status === 'closed') throw Errors.conflict('This academic year is closed. Examination results cannot be imported into it.', undefined, 'ACADEMIC_YEAR_CLOSED');
+
+    const parsed = await parseExamFile(fileName, buffer);
+    const ids = [...new Set(parsed.rows.map((r) => normalizeStudentId(r.studentId)).filter((id) => isValidStudentId(id)))];
+    const enrollments: Array<{ enrollment_id: string; student_id: string; full_name: string; mark: string | null; version: number; status: string | null }> = ids.length
+      ? await this.dataSource.query(
+          `SELECT e.id AS enrollment_id, s.student_id, s.full_name, m.marks AS mark, coalesce(m.version, 0) AS version, m.status
+             FROM enrollments e
+             JOIN students s ON s.id = e.student_id
+             LEFT JOIN examinations x ON x.academic_year_id = $2 AND x.section_id = $1 AND lower(x.name) = lower($3)
+             LEFT JOIN exam_marks m ON m.enrollment_id = e.id AND m.examination_id = x.id
+            WHERE e.academic_year_id = $2 AND e.section_id = $1 AND s.student_id = ANY($4::text[])`,
+          [input.sectionId, input.academicYearId, input.name, ids],
+        )
+      : [];
+    const byId = new Map(enrollments.map((r) => [r.student_id, r]));
+
+    const repeated = new Map<string, number[]>();
+    for (const row of parsed.rows) {
+      const id = normalizeStudentId(row.studentId);
+      if (id) repeated.set(id, [...(repeated.get(id) ?? []), row.rowNumber]);
+    }
+
+    const plan: Array<{ enrollmentId: string; marks: number; version: number }> = [];
+    const rows = parsed.rows.map((row) => {
+      const studentId = normalizeStudentId(row.studentId);
+      const issues: Array<{ severity: 'error' | 'warning'; code: string; field?: string; message: string }> = [];
+      if (!studentId) issues.push({ severity: 'error', code: 'MISSING_STUDENT_ID', field: 'Student ID', message: 'Student ID is missing.' });
+      else if (!isValidStudentId(studentId)) issues.push({ severity: 'error', code: 'INVALID_STUDENT_ID', field: 'Student ID', message: `"${row.studentId}" is not a valid Student ID.` });
+      if ((repeated.get(studentId) ?? []).length > 1) issues.push({ severity: 'error', code: 'DUPLICATE_STUDENT_ID', field: 'Student ID', message: `Student ID ${studentId} appears more than once in this file.` });
+
+      const marks = Number(row.marks);
+      if (row.marks === '' || !Number.isFinite(marks)) issues.push({ severity: 'error', code: 'INVALID_MARKS', field: 'Marks', message: 'Marks must be a number.' });
+      else if (marks < 0) issues.push({ severity: 'error', code: 'NEGATIVE_MARKS', field: 'Marks', message: 'Marks cannot be negative.' });
+      else if (marks > input.maxMarks) issues.push({ severity: 'error', code: 'MARKS_TOO_HIGH', field: 'Marks', message: `Marks cannot exceed ${input.maxMarks}.` });
+      else if (Math.round(marks * 100) / 100 !== marks) issues.push({ severity: 'error', code: 'INVALID_DECIMAL', field: 'Marks', message: 'Use at most two decimal places.' });
+
+      const enrollment = studentId ? byId.get(studentId) : undefined;
+      if (studentId && isValidStudentId(studentId) && !enrollment) issues.push({ severity: 'error', code: 'STUDENT_NOT_IN_SECTION', field: 'Student ID', message: `Student ${studentId} is not enrolled in this section.` });
+      if (row.fullName && enrollment && row.fullName.toLowerCase() !== enrollment.full_name.toLowerCase()) {
+        issues.push({ severity: 'warning', code: 'NAME_DIFFERS', field: 'Student Name', message: `The file name differs from "${enrollment.full_name}".` });
+      }
+      if (enrollment?.status === 'finalized') issues.push({ severity: 'error', code: 'MARK_FINALIZED', field: 'Marks', message: 'This student already has a finalized mark; use a correction instead.' });
+
+      const hasError = issues.some((issue) => issue.severity === 'error');
+      if (!hasError && enrollment && Number.isFinite(marks)) plan.push({ enrollmentId: enrollment.enrollment_id, marks, version: enrollment.version });
+      return {
+        rowNumber: row.rowNumber,
+        studentId: row.studentId,
+        fullName: enrollment?.full_name ?? row.fullName,
+        marks: row.marks,
+        status: hasError ? 'error' : 'ready',
+        issues,
+      };
+    });
+
+    const duplicate = await this.dataSource.query(
+      `SELECT id FROM examinations WHERE academic_year_id = $1 AND section_id = $2 AND term = $3 AND lower(name) = lower($4)`,
+      [input.academicYearId, input.sectionId, input.term, input.name],
+    );
+    if (duplicate.length) throw Errors.duplicate(`"${input.name}" already exists for this term and section.`, { examinationId: duplicate[0].id });
+
+    const token = randomUUID();
+    await this.state.setJson(`exam-import:${token}`, {
+      teacherId: auth.userId,
+      fileName,
+      academicYearId: input.academicYearId,
+      sectionId: input.sectionId,
+      term: input.term,
+      name: input.name,
+      maxMarks: input.maxMarks,
+      examDate: input.examDate ?? null,
+      rows: plan,
+      errorCount: rows.filter((row) => row.status === 'error').length,
+    }, 30 * 60);
+
+    return {
+      token,
+      expiresInSeconds: 30 * 60,
+      fileName,
+      columns: { recognised: parsed.recognised, ignored: parsed.ignoredHeaders },
+      summary: {
+        totalRows: rows.length,
+        importable: plan.length,
+        withErrors: rows.filter((row) => row.status === 'error').length,
+        withWarnings: rows.filter((row) => row.issues.some((issue) => issue.severity === 'warning')).length,
+      },
+      rows,
+    };
+  }
+
+  async commitImport(auth: AuthContext, token: string, skipInvalid: boolean) {
+    const lock = await this.state.acquireLock(`exam-import:lock:${token}`, 120);
+    if (!lock) throw Errors.conflict('This examination import is already being saved.', undefined, 'IMPORT_IN_PROGRESS');
+    try {
+      const plan = await this.state.getJson<{
+        teacherId: string;
+        fileName: string;
+        academicYearId: string;
+        sectionId: string;
+        term: number;
+        name: string;
+        maxMarks: number;
+        examDate: string | null;
+        rows: Array<{ enrollmentId: string; marks: number; version: number }>;
+        errorCount: number;
+      }>(`exam-import:${token}`);
+      if (!plan || plan.teacherId !== auth.userId) throw Errors.conflict('This import preview has expired or was already saved. Upload the file again.', undefined, 'IMPORT_EXPIRED');
+      if (plan.errorCount > 0 && !skipInvalid) throw Errors.conflict(`${plan.errorCount} row(s) have errors. Fix the file or confirm that invalid rows should be skipped.`, { errorCount: plan.errorCount }, 'IMPORT_HAS_ERRORS');
+      if (!plan.rows.length) throw Errors.conflict('There are no valid rows to import.', undefined, 'NOTHING_TO_IMPORT');
+
+      await this.scope.assertSection(auth, plan.sectionId);
+      const result = await this.dataSource.transaction(async (m) => {
+        const year = await m.findOneBy(AcademicYear, { id: plan.academicYearId });
+        if (!year) throw Errors.notFound('Academic year');
+        if (year.status === 'closed') throw Errors.conflict('This academic year is closed.', undefined, 'ACADEMIC_YEAR_CLOSED');
+        const duplicate = await m.query(
+          `SELECT id FROM examinations WHERE academic_year_id = $1 AND section_id = $2 AND term = $3 AND lower(name) = lower($4)`,
+          [plan.academicYearId, plan.sectionId, plan.term, plan.name],
+        );
+        if (duplicate.length) throw Errors.duplicate(`"${plan.name}" already exists for this term and section.`);
+
+        const exam = await m.save(
+          Examination,
+          m.create(Examination, {
+            academicYearId: plan.academicYearId,
+            sectionId: plan.sectionId,
+            term: plan.term,
+            name: plan.name,
+            maxMarks: plan.maxMarks,
+            examDate: plan.examDate,
+            createdById: auth.userId,
+          }),
+        );
+        for (const row of plan.rows) {
+          await m.save(
+            ExamMark,
+            m.create(ExamMark, {
+              examinationId: exam.id,
+              enrollmentId: row.enrollmentId,
+              marks: row.marks,
+              status: 'entered',
+              version: 1,
+              updatedById: auth.userId,
+            }),
+          );
+        }
+        const section = await m.findOneByOrFail(Section, { id: plan.sectionId });
+        await this.audit.log(m, {
+          actor: auth,
+          action: 'examination.import',
+          entityType: 'examination',
+          entityId: exam.id,
+          academicYearId: plan.academicYearId,
+          sectionId: plan.sectionId,
+          after: { name: plan.name, term: plan.term, maxMarks: plan.maxMarks, examDate: plan.examDate, importedMarks: plan.rows.length, fileName: plan.fileName },
+          context: { sectionLabel: section.label, examName: plan.name, term: plan.term, academicYear: year.label, fileName: plan.fileName },
+        });
+        return exam;
+      });
+      await this.state.delete(`exam-import:${token}`);
+      await this.state.invalidate(`year:${plan.academicYearId}`);
+      return { examination: await this.getAccessible(auth, result.id), imported: plan.rows.length, skippedRows: plan.errorCount };
+    } finally {
+      await this.state.releaseLock(`exam-import:lock:${token}`, lock);
+    }
   }
 
   async update(
